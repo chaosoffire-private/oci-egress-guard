@@ -19,6 +19,7 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          file: Containerfile
           push: true
           platforms: linux/amd64
           tags: ghcr.io/chaosoffire-private/oci-egress-guard:latest
