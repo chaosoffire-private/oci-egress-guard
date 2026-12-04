@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Monthly egress guard. Runs inside a privileged, host-network container.
+# Fail-open: on SIGTERM (or systemctl stop) the guard table is removed.
+set -euo pipefail
+
+LIMIT="${LIMIT:-9200000000000}"
+WEBHOOK="${WEBHOOK:-}"
+INTERVAL="${INTERVAL:-30}"
+TABLE="egress_guard"
+STATE_DIR="${STATE_DIR:-/var/lib/egress-guard}"
+
+mkdir -p "$STATE_DIR"
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+
+iface() {
+  ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+}
+
+# Monthly egress from the kernel interface counter (survives guard restarts).
+monthly_tx() {
+  local ifc="$1" m cur cf sm sl st tx
+  m=$(date +%Y-%m)
+  cf="$STATE_DIR/counter"
+  cur=$(cat "/sys/class/net/$ifc/statistics/tx_bytes" 2>/dev/null || echo 0)
+  sm=""; sl=0; st=0
+  [ -f "$cf" ] && read -r sm sl st <"$cf" || true
+  if [ "$sm" != "$m" ] || [ -z "${st:-}" ]; then
+    tx=0
+  elif [ "$cur" -ge "${sl:-0}" ]; then
+    tx=$((st + cur - sl))
+  else
+    tx=$((st + cur))
+  fi
+  printf '%s %s %s\n' "$m" "$cur" "$tx" >"$cf"
+  echo "$tx"
+}
+
+apply_rules() {
+  nft list table inet "$TABLE" >/dev/null 2>&1 && return 0
+  nft add table inet "$TABLE"
+  nft 'add chain inet egress_guard input { type filter hook input priority -10; policy accept; }'
+  nft 'add chain inet egress_guard output { type filter hook output priority -10; policy accept; }'
+  nft 'add chain inet egress_guard forward { type filter hook forward priority -10; policy accept; }'
+  nft add rule inet "$TABLE" input iif lo accept
+  nft add rule inet "$TABLE" input ip daddr 169.254.169.254 accept
+  nft add rule inet "$TABLE" input tcp dport 22 accept
+  nft add rule inet "$TABLE" input meta l4proto tcp reject with tcp reset
+  nft add rule inet "$TABLE" input meta l4proto udp drop
+  nft add rule inet "$TABLE" output oif lo accept
+  nft add rule inet "$TABLE" output tcp sport 22 accept
+  nft add rule inet "$TABLE" output meta l4proto tcp reject with tcp reset
+  nft add rule inet "$TABLE" output meta l4proto udp drop
+  nft add rule inet "$TABLE" forward ip daddr 169.254.169.254 accept
+  nft add rule inet "$TABLE" forward tcp dport 22 accept
+  nft add rule inet "$TABLE" forward tcp sport 22 accept
+  nft add rule inet "$TABLE" forward meta l4proto tcp reject with tcp reset
+  nft add rule inet "$TABLE" forward meta l4proto udp drop
+}
+
+clear_rules() { nft delete table inet "$TABLE" 2>/dev/null || true; }
+
+notify() {
+  [ -n "$WEBHOOK" ] || return 0
+  local payload
+  payload=$(jq -n --arg t "$1" --arg d "$2" --argjson c "$3" \
+    '{username:"egress-guard",embeds:[{title:$t,description:$d,color:$c,timestamp:(now|todate)}]}')
+  curl -sS -m 10 -o /dev/null -H 'Content-Type: application/json' -d "$payload" "$WEBHOOK" || true
+}
+
+cleanup() { log "SIGTERM: fail-open"; clear_rules; exit 0; }
+trap cleanup TERM INT
+
+log "start limit=$LIMIT interval=$INTERVAL"
+prev=""
+while :; do
+  ifc=$(iface)
+  if [ -z "${ifc:-}" ]; then
+    log "no default route; skip"
+    sleep "$INTERVAL"; continue
+  fi
+  tx=$(monthly_tx "$ifc")
+  month=$(date +%Y-%m)
+  if [ "$tx" -ge "$LIMIT" ]; then
+    state="$month:blocked"
+    if [ "$state" != "$prev" ]; then
+      notify "流量守衛啟動" "$(hostname) 本月已用 $(awk -v t="$tx" 'BEGIN{printf "%.2f TB", t/1e12}')，超過限額。
+除 SSH 外：TCP 一律 RST、UDP 一律 DROP。" 15158332
+    fi
+    apply_rules
+    log "blocked tx=$tx limit=$LIMIT"
+  else
+    clear_rules
+    state="$month:ok"
+    if [ -n "$prev" ] && [ "$state" != "$prev" ] && [ "${prev%%:*}" = "$month" ]; then
+      notify "流量守衛解除" "$(hostname) 本月用量 $(awk -v t="$tx" 'BEGIN{printf "%.2f TB", t/1e12}')，回到限額內。" 3066993
+    fi
+    log "ok tx=$tx limit=$LIMIT"
+  fi
+  prev="$state"
+  echo "$state" >"$STATE_DIR/state"
+  sleep "$INTERVAL"
+done
