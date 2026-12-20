@@ -2,8 +2,8 @@
 # Monthly egress guard. Runs inside a privileged, host-network container.
 # Fail-open: on SIGTERM (or systemctl stop) the guard table is removed.
 #
-# Accounting: table inet egress_account (defined in
-# /etc/nftables/oci/egress-account.nft, loaded via /etc/nftables/main.nft)
+# Accounting: table inet egress_accounting chain internet_egress (defined in
+# /etc/nftables/conf.d/accounting-chains.nft, loaded via /etc/nftables/main.nft)
 # counts only internet-bound egress; intra-VCN 10.0.0.0/16 and link-local /
 # OCI services 169.254.0.0/16 are excluded. The nft counter is an odometer
 # since boot / table creation; the monthly total is persisted in
@@ -14,7 +14,8 @@ LIMIT="${LIMIT:-9200000000000}"
 WEBHOOK="${WEBHOOK:-}"
 INTERVAL="${INTERVAL:-30}"
 TABLE="egress_guard"
-ACCT_TABLE="egress_account"
+ACCT_TABLE="egress_accounting"
+INTERNET_CHAIN="internet_egress"
 STATE_DIR="${STATE_DIR:-/var/lib/egress-guard}"
 
 mkdir -p "$STATE_DIR"
@@ -39,7 +40,7 @@ ensure_account() {
 # Cumulative internet-bound egress bytes (odometer since boot / table creation).
 internet_tx() {
 	ensure_account "$1"
-	nft -j list chain inet "$ACCT_TABLE" postrouting 2>/dev/null |
+	nft -j list chain inet "$ACCT_TABLE" "$INTERNET_CHAIN" 2>/dev/null |
 		jq -r '[.. | objects | select(has("counter")) | .counter.bytes] | first // 0'
 }
 
