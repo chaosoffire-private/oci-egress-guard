@@ -28,13 +28,16 @@ iface() {
 # Fallback if /etc/nftables/main.nft was not loaded (e.g. nftables reloaded
 # with a different config). Must match /etc/nftables/oci/egress-account.nft.
 ensure_account() {
-	local ifc="$1"
-	[ -n "$ifc" ] || return 0
-	nft list chain inet "$ACCT_TABLE" postrouting >/dev/null 2>&1 && return 0
-	nft list table inet "$ACCT_TABLE" >/dev/null 2>&1 || nft add table inet "$ACCT_TABLE"
-	nft "add chain inet $ACCT_TABLE postrouting { type filter hook postrouting priority 0; policy accept; }"
-	nft add rule inet "$ACCT_TABLE" postrouting oifname "$ifc" \
-		ip daddr != 10.0.0.0/16 ip daddr != 169.254.0.0/16 counter
+  local ifc="$1"
+  [ -n "$ifc" ] || return 0
+  nft list chain inet "$ACCT_TABLE" "$INTERNET_CHAIN" >/dev/null 2>&1 && return 0
+  nft list table inet "$ACCT_TABLE" >/dev/null 2>&1 || nft add table inet "$ACCT_TABLE"
+  nft "add chain inet $ACCT_TABLE $INTERNET_CHAIN { }"
+  nft add rule inet "$ACCT_TABLE" "$INTERNET_CHAIN" oifname "$ifc" \
+    ip daddr != 10.0.0.0/16 ip daddr != 169.254.0.0/16 counter
+  nft list chain inet "$ACCT_TABLE" postrouting >/dev/null 2>&1 || \
+    nft "add chain inet $ACCT_TABLE postrouting { type filter hook postrouting priority 0; policy accept; }"
+  nft add rule inet "$ACCT_TABLE" postrouting jump "$INTERNET_CHAIN"
 }
 
 # Cumulative internet-bound egress bytes (odometer since boot / table creation).
